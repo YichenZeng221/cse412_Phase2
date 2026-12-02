@@ -90,6 +90,7 @@ STATIC_CSS = """
 .aav{width:28px;height:28px;border-radius:8px;background:var(--primary);color:var(--on-primary);font-family:'Alata',sans-serif;font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:4px}
 [class*="st-key-ans_"]{border:1px solid var(--line);border-radius:12px;background:var(--card);padding:16px;animation:enter 200ms cubic-bezier(.2,0,0,1)}
 [class*="st-key-ans_"] p{font-size:14px;line-height:21px}
+[class*="st-key-ans_"]:not(:has([data-testid="stMarkdownContainer"])){display:none}
 
 /* tables from markdown */
 .stMarkdown table{width:100%;border-collapse:separate;border-spacing:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;font-size:13px;font-variant-numeric:tabular-nums}

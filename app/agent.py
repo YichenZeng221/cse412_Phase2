@@ -116,14 +116,37 @@ def describe_error(e: Exception) -> tuple[str, str]:
     return type(e).__name__, str(e)
 
 
-def _generate(client: genai.Client, **kwargs):
+def _stream(client: genai.Client, **kwargs):
+    """Yield streamed chunks. A transient error is retried only if nothing was received yet."""
     for delay in (*RETRY_DELAYS, None):
+        received = False
         try:
-            return client.models.generate_content(**kwargs)
+            for chunk in client.models.generate_content_stream(**kwargs):
+                received = True
+                yield chunk
+            return
         except errors.APIError as e:
-            if getattr(e, "code", None) not in RETRY_CODES or delay is None:
+            if received or getattr(e, "code", None) not in RETRY_CODES or delay is None:
                 raise
             time.sleep(delay)
+
+
+def _merge_parts(parts: list) -> list:
+    """Join consecutive streamed text fragments of the same kind (thought or answer) into one part."""
+    out: list = []
+    for p in parts:
+        prev = out[-1] if out else None
+        if (prev is not None and p.text is not None and prev.text is not None
+                and not p.function_call and not prev.function_call
+                and bool(p.thought) == bool(prev.thought)):
+            out[-1] = types.Part(
+                text=prev.text + p.text,
+                thought=prev.thought or None,
+                thought_signature=p.thought_signature or prev.thought_signature,
+            )
+        else:
+            out.append(p)
+    return out
 
 
 def make_client() -> genai.Client:
@@ -136,8 +159,9 @@ def make_client() -> genai.Client:
 def ask(client: genai.Client, contents: list[types.Content], question: str, on_event=None) -> tuple[str, list[dict[str, Any]]]:
     """Run one question. On any exception the history is restored and the exception re-raised.
 
-    on_event(kind, payload) is called live: ("thought", text), ("tool_call", {name, args}),
-    ("tool_result", {name, result}).
+    on_event(kind, payload) is called live: "thought_delta" / "text_delta" (streamed text fragments),
+    "thought" ({text, tokens} when a reasoning block is complete), "tool_call" ({name, args}),
+    "tool_result" ({name, result}).
     """
     start = len(contents)
     try:
@@ -171,19 +195,37 @@ def _ask(client: genai.Client, contents: list[types.Content], question: str, on_
         return text, trace
 
     for _ in range(MAX_STEPS):
-        resp = _generate(client, model=model, contents=contents, config=config)
-        total_tokens += getattr(resp.usage_metadata, "total_token_count", 0) or 0
-        if not resp.candidates or not resp.candidates[0].content:
+        raw_parts: list = []
+        usage = None
+        for chunk in _stream(client, model=model, contents=contents, config=config):
+            if chunk.usage_metadata:
+                usage = chunk.usage_metadata
+            cand = chunk.candidates[0] if chunk.candidates else None
+            if not cand or not cand.content or not cand.content.parts:
+                continue
+            for p in cand.content.parts:
+                raw_parts.append(p)
+                if p.text and p.thought:
+                    emit("thought_delta", p.text)
+                elif p.text:
+                    emit("text_delta", p.text)
+        if usage:
+            total_tokens += getattr(usage, "total_token_count", 0) or 0
+        model_parts = _merge_parts(raw_parts)
+        if not model_parts:
             return done("The model returned no answer (possibly blocked). Try rephrasing.")
-        contents.append(resp.candidates[0].content)
-        thought = "\n".join(p.text for p in (resp.candidates[0].content.parts or []) if getattr(p, "thought", False) and p.text)
+        contents.append(types.Content(role="model", parts=model_parts))
+        thought = "\n".join(p.text for p in model_parts if p.thought and p.text)
         if thought:
-            tokens = getattr(resp.usage_metadata, "thoughts_token_count", None)
+            tokens = getattr(usage, "thoughts_token_count", None) if usage else None
             trace.append({"thought": thought, "tokens": tokens})
             emit("thought", {"text": thought, "tokens": tokens})
-        calls = resp.function_calls or []
+        calls = [p.function_call for p in model_parts if p.function_call]
+        narration = "".join(p.text for p in model_parts if p.text and not p.thought).strip()
+        if calls and narration:
+            trace.append({"note": narration})
         if not calls:
-            return done(resp.text or "(empty response)")
+            return done("".join(p.text for p in model_parts if p.text and not p.thought) or "(empty response)")
         parts = []
         for fc in calls:
             args = dict(fc.args or {})

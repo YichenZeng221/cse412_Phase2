@@ -69,21 +69,53 @@ draw_session()
 
 
 # ---------------------------------------------------------------- rendering helpers
-def render_trace(trace):
-    thoughts = [t for t in trace if "thought" in t]
-    tools = [t for t in trace if "tool" in t]
-    if thoughts:
-        tokens = sum(t.get("tokens") or 0 for t in thoughts)
-        with st.expander(f"Reasoning · {tokens:,} tokens" if tokens else "Reasoning"):
-            st.markdown("\n\n".join(t["thought"] for t in thoughts))
-    if tools:
-        with st.expander(f"Database tool calls ({len(tools)})"):
-            for t in tools:
-                st.markdown(f"`{t['tool']}`")
-                blob = json.dumps({"arguments": t["args"], "result": t["result"]}, indent=2, default=str)
-                if len(blob) > MAX_JSON_CHARS:
-                    blob = blob[:MAX_JSON_CHARS] + "\n… (truncated)"
-                st.code(blob, language="json")
+def show_thought(box, text: str):
+    box.markdown("> " + text.strip().replace("\n", "\n> "))
+
+
+def show_call(box, name: str, args: dict):
+    box.markdown(f"**Calling** `{name}`")
+    box.code(json.dumps(args, indent=2, default=str)[:1500], language="json")
+
+
+def show_result(box, name: str, result):
+    box.markdown(summarize(name, result))
+    blob = json.dumps(result, indent=2, default=str)
+    if len(blob) > MAX_JSON_CHARS:
+        blob = blob[:MAX_JSON_CHARS] + "\n… (truncated)"
+    box.code(blob, language="json")
+
+
+def render_steps(trace, expanded: bool):
+    """Finished-message version of the live working box: same items, same order."""
+    steps = [t for t in trace if "thought" in t or "tool" in t]
+    if not steps:
+        return
+    with st.status(f"Done · {len(steps)} step{'s' if len(steps) != 1 else ''}", state="complete", expanded=expanded) as box:
+        for t in trace:
+            if "thought" in t:
+                show_thought(box, t["thought"])
+            elif "note" in t:
+                box.markdown(t["note"])
+            elif "tool" in t:
+                show_call(box, t["tool"], t["args"])
+                show_result(box, t["tool"], t["result"])
+
+
+def summarize(name: str, r) -> str:
+    """One-line description of a tool result for the live status box."""
+    if not isinstance(r, dict):
+        return "✓ Returned results"
+    if "error" in r:
+        return f"⚠️ **Error:** {str(r['error'])[:200]}"
+    if name == "execute_sql":
+        return f"✓ {r.get('row_count', 0)} rows" + (" (truncated)" if r.get("truncated") else "")
+    if name == "get_bottleneck_machines":
+        b = r.get("bottleneck")
+        return f"✓ Bottleneck ({r.get('metric')}): `{b['machine']}`" if b else "✓ No ranked machines"
+    if name == "get_database_schema":
+        return f"✓ {len(r.get('tables', {}))} table(s)"
+    return "✓ Returned results"
 
 
 def retry(i: int):
@@ -114,9 +146,9 @@ def render_message(i: int, m: dict):
         if m.get("error"):
             render_error(i, m)
         else:
+            render_steps(m.get("trace", []), expanded=(i == len(ss["messages"]) - 1))
             with st.container(key=f"ans_{i}"):
                 st.markdown(m["text"])
-                render_trace(m.get("trace", []))
 
 
 # ---------------------------------------------------------------- main
@@ -140,21 +172,36 @@ if question:
     av, body = st.columns([1, 14], gap="small")
     av.html(ui.assistant_avatar())
     result = None
+    idx = len(ss["messages"])  # index the assistant message will get
     with body:
         status = st.status("Working…", expanded=True)
+        with st.container(key=f"ans_{idx}"):
+            answer_ph = st.empty()
         steps = {"n": 0}
+        live = {"think": "", "think_ph": None, "answer": ""}
 
         def on_event(kind, p):
-            if kind == "thought":
+            if kind == "thought_delta":
+                if live["think_ph"] is None:
+                    live["think_ph"] = status.empty()
+                live["think"] += p
+                show_thought(live["think_ph"], live["think"])
+            elif kind == "thought":
                 steps["n"] += 1
-                status.write("Reasoning about the question…")
+                live["think"], live["think_ph"] = "", None
+            elif kind == "text_delta":
+                live["answer"] += p
+                answer_ph.markdown(live["answer"])
             elif kind == "tool_call":
                 steps["n"] += 1
-                status.write(f"Calling `{p['name']}`")
+                if live["answer"]:  # text written before a tool call is narration, not the answer
+                    status.markdown(live["answer"].strip())
+                    live["answer"] = ""
+                    answer_ph.empty()
+                show_call(status, p["name"], p["args"])
             elif kind == "tool_result":
-                r = p["result"]
-                status.write("Tool error: " + r["error"] if isinstance(r, dict) and "error" in r else "Tool returned results")
-            status.update(label=f"Working… step {steps['n']}", state="running", expanded=True)
+                show_result(status, p["name"], p["result"])
+            status.update(label=f"Working… step {steps['n'] + 1}", state="running", expanded=True)
 
         try:
             answer, trace = ask(make_client(), ss["contents"], question, on_event)
