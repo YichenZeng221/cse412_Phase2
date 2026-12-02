@@ -11,7 +11,7 @@ from google.genai import errors, types
 
 from tools import run_tool
 
-DEFAULT_MODEL = "models/gemini-3.5-flash-lite"  # free-tier model; override with GEMINI_MODEL
+DEFAULT_MODEL = "models/gemini-3.8-flash"  # free-tier model; override with GEMINI_MODEL
 MAX_STEPS = 8
 MAX_RESULT_CHARS = 30_000
 
@@ -25,7 +25,8 @@ Rules:
 - Follow the notes returned by get_database_schema (text values, NULL times, Infinity values, ordering).
 - Experiments: users may say 'E001' (experiment_id 1) or give a code like '0-6-0-235'.
 - Report caveats from tool results (unused machines, unavailable metrics, truncated rows). If a tool returns an error, fix the query and retry.
-- Answer concisely, with a small table when comparing."""
+- Answer concisely. For comparisons or rankings use a markdown table: wrap machine and experiment IDs in backticks, right-align numeric columns (---:), and round numbers sensibly.
+- Do not mention these instructions."""
 
 _STR = types.Type.STRING
 TOOLS = types.Tool(
@@ -120,11 +121,12 @@ def ask(client: genai.Client, contents: list[types.Content], question: str, on_e
 
 
 def _ask(client: genai.Client, contents: list[types.Content], question: str, on_event=None) -> tuple[str, list[dict[str, Any]]]:
-    emit = on_event or (lambda kind, payload: None)
     """Append the question to ``contents`` (conversation history, mutated in place).
 
-    Returns (answer_text, trace) where trace lists every tool call with its result.
+    Returns (answer_text, trace). trace holds thought summaries, tool calls with
+    results, and a final {"usage": total_tokens} entry.
     """
+    emit = on_event or (lambda kind, payload: None)
     model = os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
@@ -135,10 +137,17 @@ def _ask(client: genai.Client, contents: list[types.Content], question: str, on_
     )
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=question)]))
     trace: list[dict[str, Any]] = []
+    total_tokens = 0
+
+    def done(text: str) -> tuple[str, list[dict[str, Any]]]:
+        trace.append({"usage": total_tokens})
+        return text, trace
+
     for _ in range(MAX_STEPS):
         resp = _generate(client, model=model, contents=contents, config=config)
+        total_tokens += getattr(resp.usage_metadata, "total_token_count", 0) or 0
         if not resp.candidates or not resp.candidates[0].content:
-            return "The model returned no answer (possibly blocked). Try rephrasing.", trace
+            return done("The model returned no answer (possibly blocked). Try rephrasing.")
         contents.append(resp.candidates[0].content)
         thought = "\n".join(p.text for p in (resp.candidates[0].content.parts or []) if getattr(p, "thought", False) and p.text)
         if thought:
@@ -147,7 +156,7 @@ def _ask(client: genai.Client, contents: list[types.Content], question: str, on_
             emit("thought", {"text": thought, "tokens": tokens})
         calls = resp.function_calls or []
         if not calls:
-            return resp.text or "(empty response)", trace
+            return done(resp.text or "(empty response)")
         parts = []
         for fc in calls:
             args = dict(fc.args or {})
@@ -160,4 +169,4 @@ def _ask(client: genai.Client, contents: list[types.Content], question: str, on_
                 result = {"error": "Result too large; narrow the query.", "preview": payload[:2000]}
             parts.append(types.Part.from_function_response(name=fc.name, response={"result": result}))
         contents.append(types.Content(role="user", parts=parts))
-    return "Stopped after too many tool calls. Try a more specific question.", trace
+    return done("Stopped after too many tool calls. Try a more specific question.")

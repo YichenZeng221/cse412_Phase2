@@ -1,5 +1,7 @@
 """Streamlit chat UI. Run from the project root:  streamlit run app/streamlit_app.py"""
+import json
 import os
+import traceback
 from pathlib import Path
 
 import streamlit as st
@@ -7,100 +9,160 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-from agent import make_client, ask, describe_error  # noqa: E402
-from tools import run_tool  # noqa: E402
+import ui  # noqa: E402
+from agent import DEFAULT_MODEL, ask, describe_error, make_client  # noqa: E402
+from tools import ping  # noqa: E402
 
-st.set_page_config(page_title="Mini-Fab Data Agent", page_icon="🏭", layout="wide")
-st.title("🏭 Two-Stage Mini-Fab Data Agent")
-
-@st.dialog("Something went wrong")
-def error_dialog(title: str, message: str, question: str):
-    st.error(f"**{title}**")
-    st.write(message)
-    c1, c2 = st.columns(2)
-    if c1.button("Retry", type="primary"):
-        st.session_state["pending"] = question
-        st.rerun()
-    if c2.button("Close"):
-        st.rerun()
-
-
-def render_trace(trace):
-    for t in trace:
-        if "thought" in t:
-            label = "💭 Reasoning" + (f" ({t['tokens']} tokens)" if t.get("tokens") else "")
-            with st.expander(label):
-                st.markdown(t["thought"])
-        else:
-            with st.expander(f"🔧 {t['tool']}"):
-                st.json(t["args"])
-                st.json(t["result"], expanded=False)
-
+st.set_page_config(page_title="Mini-Fab Data Agent", page_icon="🔬", layout="centered", initial_sidebar_state="expanded")
+ui.inject()
 
 EXAMPLES = [
-    "Show the available information for experiment E001.",
     "Which machines belong to E001?",
-    "Find the bottleneck machines in E001 by throughput and by turnaround.",
-    "Compare machine performance between experiments 0-6-0-235 and 6-0-0-235.",
-    "Give the average observed values for the first numeric trajectory of E001's machine a1.",
+    "Find the bottleneck machines in E001",
+    "Compare machine performance between 0-6-0-235 and 6-0-0-235",
+    "Show a trajectory's observations ordered by time",
 ]
+MAX_JSON_CHARS = 6000
 
+ss = st.session_state
+ss.setdefault("contents", [])   # Gemini history
+ss.setdefault("messages", [])   # what we render
+ss.setdefault("tokens", 0)
+if "db" not in ss:
+    ss["db"] = ping()
+
+
+def reset():
+    for k in ("contents", "messages", "tokens", "pending"):
+        ss.pop(k, None)
+
+
+# ---------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.subheader("Connection")
-    st.caption(
-        f"DB: `{os.environ.get('PGUSER', 'agent_ro')}@{os.environ.get('PGHOST', 'localhost')}:"
-        f"{os.environ.get('PGPORT', '5432')}/{os.environ.get('PGDATABASE', 'cse412_team19')}`"
-    )
-    st.caption(f"Model: `{os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash')}`")
-    if st.button("Test database"):
-        r = run_tool("get_database_schema", {})
-        st.error(r["error"]) if "error" in r else st.success(f"Connected, {len(r['tables'])} tables")
-    if st.button("New conversation"):
-        st.session_state.clear()
+    st.html(ui.brand())
+    if st.button("New conversation", type="primary", icon=":material/add:", width="stretch"):
+        reset()
         st.rerun()
-    st.subheader("Try")
-    for ex in EXAMPLES:
-        if st.button(ex, key=ex):
-            st.session_state["pending"] = ex
+    session_ph = st.empty()
 
-st.session_state.setdefault("contents", [])   # Gemini history
-st.session_state.setdefault("messages", [])   # what we render
+    db = ss["db"]
+    ping_text = f"Ping OK · {db['ms']} ms" if db["ok"] else (db["error"] or "Connection failed")
+    with st.container(key="status_card" if db["ok"] else "status_card_bad"):
+        st.html(ui.status_rows(
+            db["ok"],
+            os.environ.get("PGUSER", "agent_ro"),
+            f"{os.environ.get('PGHOST', 'localhost')}:{os.environ.get('PGPORT', '5432')}",
+            os.environ.get("GEMINI_MODEL", DEFAULT_MODEL).removeprefix("models/"),
+            ping_text,
+        ))
+        if st.button("Test database", icon=":material/database:", width="stretch", key="test_db"):
+            ss["db"] = ping()
+            st.rerun()
 
-for m in st.session_state["messages"]:
-    with st.chat_message(m["role"]):
-        st.markdown(m["text"])
-        render_trace(m.get("trace", []))
 
-question = st.chat_input("Ask about the experiments…") or st.session_state.pop("pending", None)
+def draw_session():
+    users = [m for m in ss["messages"] if m["role"] == "user"]
+    session_ph.html(ui.session_block(users[0]["text"] if users else None, len(users), ss["tokens"]))
+
+
+draw_session()
+
+
+# ---------------------------------------------------------------- rendering helpers
+def render_trace(trace):
+    thoughts = [t for t in trace if "thought" in t]
+    tools = [t for t in trace if "tool" in t]
+    if thoughts:
+        tokens = sum(t.get("tokens") or 0 for t in thoughts)
+        with st.expander(f"Reasoning · {tokens:,} tokens" if tokens else "Reasoning"):
+            st.markdown("\n\n".join(t["thought"] for t in thoughts))
+    if tools:
+        with st.expander(f"Database tool calls ({len(tools)})"):
+            for t in tools:
+                st.markdown(f"`{t['tool']}`")
+                blob = json.dumps({"arguments": t["args"], "result": t["result"]}, indent=2, default=str)
+                if len(blob) > MAX_JSON_CHARS:
+                    blob = blob[:MAX_JSON_CHARS] + "\n… (truncated)"
+                st.code(blob, language="json")
+
+
+def retry(i: int):
+    msgs = ss["messages"]
+    ss["pending"] = msgs[i]["question"]
+    del msgs[i - 1:i + 1]  # the user message and the error card; the question is asked again
+    st.rerun()
+
+
+def render_error(i: int, m: dict):
+    e = m["error"]
+    with st.container(key=f"err_{i}"):
+        st.markdown(f"**{e['title']}**")
+        st.write(e["message"])
+        if st.button("Retry request", key=f"retry_{i}", icon=":material/refresh:"):
+            retry(i)
+        with st.expander("Technical error details"):
+            st.code(e["details"], language="text")
+
+
+def render_message(i: int, m: dict):
+    if m["role"] == "user":
+        st.html(ui.user_bubble(m["text"]))
+        return
+    av, body = st.columns([1, 14], gap="small")
+    av.html(ui.assistant_avatar(error=bool(m.get("error"))))
+    with body:
+        if m.get("error"):
+            render_error(i, m)
+        else:
+            with st.container(key=f"ans_{i}"):
+                st.markdown(m["text"])
+                render_trace(m.get("trace", []))
+
+
+# ---------------------------------------------------------------- main
+question = st.chat_input("Ask about fab experiments, machines, or bottlenecks…") or ss.pop("pending", None)
+
+if not ss["messages"] and not question:
+    st.html(ui.welcome(ss["db"]["ok"]))
+    with st.container(horizontal=True, key="chips"):
+        for i, ex in enumerate(EXAMPLES):
+            if st.button(ex, key=f"chip_{i}"):
+                ss["pending"] = ex
+                st.rerun()
+
+for i, m in enumerate(ss["messages"]):
+    render_message(i, m)
+
 if question:
-    st.session_state["messages"].append({"role": "user", "text": question})
-    with st.chat_message("user"):
-        st.markdown(question)
-    error = None
-    with st.chat_message("assistant"):
+    ss["messages"].append({"role": "user", "text": question})
+    draw_session()
+    st.html(ui.user_bubble(question))
+    av, body = st.columns([1, 14], gap="small")
+    av.html(ui.assistant_avatar())
+    result = None
+    with body:
         status = st.status("Working…", expanded=True)
+        steps = {"n": 0}
 
         def on_event(kind, p):
             if kind == "thought":
-                status.markdown("💭 " + p["text"])
+                steps["n"] += 1
+                status.write("Reasoning about the question…")
             elif kind == "tool_call":
-                status.write(f"🔧 Calling `{p['name']}`")
-                status.json(p["args"])
+                steps["n"] += 1
+                status.write(f"Calling `{p['name']}`")
             elif kind == "tool_result":
                 r = p["result"]
-                status.write("⚠️ Tool error: " + r["error"] if isinstance(r, dict) and "error" in r else "✅ Tool returned")
+                status.write("Tool error: " + r["error"] if isinstance(r, dict) and "error" in r else "Tool returned results")
+            status.update(label=f"Working… step {steps['n']}", state="running", expanded=True)
 
         try:
-            answer, trace = ask(make_client(), st.session_state["contents"], question, on_event)
+            answer, trace = ask(make_client(), ss["contents"], question, on_event)
+            result = {"role": "assistant", "text": answer, "trace": trace}
+            ss["tokens"] += sum(t.get("usage", 0) for t in trace)
         except Exception as e:  # missing key, quota, overload, network
-            error = describe_error(e)
-            status.update(label="Failed", state="error", expanded=False)
-        if error is None:
-            status.update(label="Done", state="complete", expanded=False)
-            st.markdown(answer)
-            render_trace(trace)
-    if error is None:
-        st.session_state["messages"].append({"role": "assistant", "text": answer, "trace": trace})
-    else:
-        st.session_state["messages"].pop()  # drop the unanswered question; Retry re-asks it
-        error_dialog(error[0], error[1], question)
+            title, message = describe_error(e)
+            result = {"role": "assistant", "question": question,
+                      "error": {"title": title, "message": message, "details": traceback.format_exc()}}
+    ss["messages"].append(result)
+    st.rerun()

@@ -56,6 +56,19 @@ def _rows(rows: list[dict]) -> list[dict]:
     return [{k: _jsonable(v) for k, v in r.items()} for r in rows]
 
 
+def ping() -> dict:
+    """Cheap connectivity check for the sidebar status card."""
+    import time
+    t0 = time.perf_counter()
+    try:
+        with connect() as conn:
+            conn.execute("SELECT 1")
+        return {"ok": True, "ms": round((time.perf_counter() - t0) * 1000), "error": None}
+    except Exception as e:
+        first = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        return {"ok": False, "ms": None, "error": first[:80]}
+
+
 # --- tool 1: get_database_schema ------------------------------------------------
 
 SCHEMA_NOTES = [
