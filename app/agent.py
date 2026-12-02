@@ -11,7 +11,7 @@ from google.genai import errors, types
 
 from tools import run_tool
 
-DEFAULT_MODEL = "models/gemini-3.8-flash"  # free-tier model; override with GEMINI_MODEL
+DEFAULT_MODEL = "models/gemini-3.5-flash-lite"  # free-tier model; override with GEMINI_MODEL
 MAX_STEPS = 8
 MAX_RESULT_CHARS = 30_000
 
