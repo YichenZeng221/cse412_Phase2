@@ -1,0 +1,34 @@
+# Theme tokens from the Stitch "Cleanroom Telemetry" design system.
+# Streamlit picks [theme.light] or [theme.dark] from the viewer's system setting
+# (or their choice in Streamlit's own Settings menu).
+
+[theme.light]
+primaryColor = "#003759"
+backgroundColor = "#F9F9FD"
+secondaryBackgroundColor = "#F3F3F7"
+textColor = "#1A1C1F"
+borderColor = "#C2C7CF"
+baseRadius = "0.5rem"
+font = "sans serif"
+codeFont = "monospace"
+
+[theme.light.sidebar]
+backgroundColor = "#F3F3F7"
+secondaryBackgroundColor = "#EDEDF1"
+
+[theme.dark]
+primaryColor = "#9ECBF8"
+backgroundColor = "#111416"
+secondaryBackgroundColor = "#1E2023"
+textColor = "#E2E2E6"
+borderColor = "#42474E"
+baseRadius = "0.5rem"
+font = "sans serif"
+codeFont = "monospace"
+
+[theme.dark.sidebar]
+backgroundColor = "#1A1C1F"
+secondaryBackgroundColor = "#282A2D"
+
+[client]
+toolbarMode = "minimal"

@@ -4,3 +4,5 @@ __pycache__/
 
 /data/Two-Stage_Dataset.zip
 /report/
+
+.env
